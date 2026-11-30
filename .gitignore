@@ -1,0 +1,40 @@
+# 模型和数据（体积太大，不入库）
+models/
+*.gguf
+*.safetensors
+*.bin
+
+# 编译产物
+build/
+build-*/
+src/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行时
+*.log
+*.err
+*.out
+logs/
+sessions/
+
+# 抓图 / 测试夹具
+workspace/
+*.png
+!docs/**/*.png
+
+# 系统
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
