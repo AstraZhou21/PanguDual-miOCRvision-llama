@@ -34,6 +34,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import zhou_ruler
+
 # ---------------------------------------------------------------- 配置
 HOST = "127.0.0.1"
 DAEMON_PORT = int(os.environ.get("DAEMON_PORT", "8092"))
@@ -361,19 +363,34 @@ def _ocr_one(data_url, timeout=60):
 
 
 def _postprocess(text):
-    """对模型输出做最后一道清洗。
+    """对模型输出做最后一道清洗 —— 走 ZhouRuler 的输出规则链。
 
     踩坑：块扩散在收尾阶段会退化成「同一字符/同一短句无限重复」
-    （实测出现过 211 字符里 190 个逗号），Cherry 那边看到就是一屏 `,,,,,,`。
-    这里复用 OCR 那套 _cut_repeats，只处理「至少重复 3 次的短单元」，
-    正常代码和正常中文不会被误伤。
+    （实测出现过 211 字符里 190 个逗号，也见过整屏 `，，，，，，，，，`）。
+
+    以前这里内联一份 _cut_repeats，现在统一交给 ZhouRuler 的
+    clean_output()：它在 rules/*_output.json 里是 `cut_terminal_repeat` 规则，
+    用户改 JSON 就能调 min_len / keep，不用改代码。
     """
     if not text:
         return text
-    out = _cut_repeats(text, min_len=1, max_len=80, keep=2)
-    if len(out) < len(text):
-        log("输出复读已截断：%d → %d 字" % (len(text), len(out)))
+    out = text
+    try:
+        eng = zhou_ruler.get_engine(log=log)
+        wm = zhou_ruler.WorkingMemory(text="")
+        out2 = eng.clean_output(wm, out)
+        if out2 != out:
+            log("ZhouRuler 清洗输出：%d → %d 字（触发 %s）" % (len(out), len(out2), wm.fired))
+            # 万一被删光了，把原文打出来，否则根本不知道是哪条正则干的
+            if not out2 and out:
+                log("⚠ 清洗把 %d 字删光了，原文：%r" % (len(out), out[:200]))
+        out = out2
+    except Exception as e:
+        # 规则引擎出任何问题都不能让回答挂掉，退回内联兜底
+        log("ZhouRuler 清洗出错，用内联兜底：%s" % e)
+        out = _cut_repeats(out, min_len=1, max_len=80, keep=2)
     return _extract_code(out)
+
 
 
 def _extract_code(text):
@@ -483,6 +500,47 @@ def _has_image(payload):
         if isinstance(m.get("images"), list) and m.get("images"):
             return True
     return False
+
+
+# ---------- ZhouRuler 辅助 ----------
+
+def _last_user_text(payload):
+    """取最后一条 user 消息的纯文本（列表形式就拼起来）。
+
+    OCR 包装的那段要单独排除，规则要看的是「用户原话」，
+    否则 OCR 出来的试卷文字会把「读一下」「求…的值」这些都带进来。
+    """
+    for m in reversed(payload.get("messages") or []):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    t = p.get("text") or ""
+                    if not t.startswith("图片里的文字如下："):
+                        parts.append(t)
+            return "\n".join(parts).strip()
+    return ""
+
+
+def _ocr_text_of(payload):
+    """把 OCR 生成的「图片里的文字如下」那几段拼出来，供规则判断识图质量。"""
+    buf = []
+    for m in (payload.get("messages") or []):
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for p in c:
+            if isinstance(p, dict) and p.get("type") == "text":
+                t = p.get("text") or ""
+                if t.startswith("图片里的文字如下："):
+                    body = t.split("---")
+                    buf.append(body[1] if len(body) > 1 else t)
+    return "\n".join(buf)
 
 
 CHERRY_DB = os.environ.get(
@@ -831,6 +889,59 @@ class Handler(BaseHTTPRequestHandler):
                 _norm_images(req)
                 has_img = _has_image(req)
 
+        # ---- ZhouRuler：能自己干的事，别让模型去辩论 ----
+        # 命中 CF >= 0.6 的规则就自己处理（读文件 / 搜索 / 反问 / 算术），
+        # 模型根本不参与；没命中才往下走。
+        _wm = None
+        try:
+            _eng = zhou_ruler.get_engine(log=log)
+            _wm = zhou_ruler.WorkingMemory(
+                text=_last_user_text(req),
+                ocr_text=_ocr_text_of(req),
+                has_image=has_img,
+                n_tools=len(req.get("tools") or []))
+            _res = _eng.infer(_wm)
+            if _res:
+                _kind, _val = _res
+                if _kind == "reply":
+                    _txt = _val or ""
+                    log("ZhouRuler 直答（%s）→ %s" % (",".join(_wm.fired), _txt[:60]))
+                    if want_stream:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.close_connection = True
+                        def _ev(obj):
+                            self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n")
+                                             .encode("utf-8"))
+                            self.wfile.flush()
+                        _ev({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})
+                        _ev({"choices": [{"index": 0, "delta": {"content": _txt}}]})
+                        _ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    else:
+                        self._send(200, json.dumps({
+                            "id": "zhou-ruler", "object": "chat.completion",
+                            "model": req.get("model") or "pangu-diffusion-7b",
+                            "choices": [{"index": 0, "message": {"role": "assistant",
+                                                                  "content": _txt},
+                                         "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                                      "total_tokens": 0}}, ensure_ascii=False).encode("utf-8"))
+                    return
+                if _kind == "prompt" and _val:
+                    for _m in reversed(req.get("messages") or []):
+                        if _m.get("role") == "user":
+                            _m["content"] = _val
+                            break
+                    body = json.dumps(req, ensure_ascii=False).encode("utf-8")
+                    log("ZhouRuler 改写 prompt（%s）" % ",".join(_wm.fired))
+        except Exception as e:
+            log("ZhouRuler 出错：%s" % e)
+
         # ---- 流式：0 秒先把响应头和 role chunk 发出去，再去冷启动 / 调模型 ----
         # 否则 Cherry 要干等 6 秒冷启动 + 30 秒推理才见到第一个字节，
         # 直接判「返回内容格式无效」。
@@ -898,13 +1009,40 @@ class Handler(BaseHTTPRequestHandler):
                 r, conn = forward("POST", self.path, body)
                 ctype = r.getheader("Content-Type", "application/json")
                 if "text/event-stream" in ctype:
-                    while True:
-                        data = r.readline()
-                        if not data:
+                    # 流式：先把 content 全收下来，收完统一走 ZhouRuler 清洗再一次性发。
+                    #
+                    # 为什么要缓冲？原来这里是 `self.wfile.write(data)` 原样转发，
+                    # 结果模型退化成「，，，，，，，，」时那串垃圾直接漏到 Cherry 上，
+                    # 而 _postprocess（含 cut_terminal_repeat 规则）只有非流式分支才调。
+                    # 块扩散本来就是一次出一整块 32 token，逐 token 转发也没多少实时感，
+                    # 换来的是「输出不会满屏逗号」。
+                    acc = []
+                    for line in r:
+                        s = line.decode("utf-8", "replace")
+                        if not s.startswith("data: "):
+                            continue
+                        payload = s[6:].strip()
+                        if payload == "[DONE]":
                             break
-                        with wlock:
-                            self.wfile.write(data)
-                            self.wfile.flush()
+                        try:
+                            d = json.loads(payload)
+                        except Exception:
+                            continue
+                        for ch in (d.get("choices") or []):
+                            piece = (ch.get("delta") or {}).get("content") or ""
+                            if piece:
+                                acc.append(piece)
+                    conn.close()
+                    raw = "".join(acc)
+                    txt = _postprocess(raw) if raw else ""
+                    if raw and len(txt) != len(raw):
+                        log("流式输出清洗：%d → %d 字" % (len(raw), len(txt)))
+                    chunk(content=txt)
+                    chunk(finish="stop")
+                    with wlock:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    return
                 else:
                     d = json.loads(r.read().decode("utf-8", "replace"))
                     conn.close()

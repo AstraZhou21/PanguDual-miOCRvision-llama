@@ -736,6 +736,42 @@ int main(int argc, char ** argv) {
     callback_data cb_data               = { &diff_params, vocab, n_input };
     diff_params.step_callback_user_data = &cb_data;
 
+    // ---------- 思考链抑制（logit bias） ----------
+    // 盘古的 chat template 没有 nothink 开关，一上来必写「嗯，用户让我…」/「Okay, let's…」。
+    // 环境变量 DIFFUSION_SUPPRESS 可以覆盖默认列表（用 | 分隔）；设成空字符串则关闭。
+    {
+        const char * env_sup = getenv("DIFFUSION_SUPPRESS");
+        std::string  list    = env_sup ? std::string(env_sup)
+                                       : std::string("嗯|哦|噢|啊|好|好的|OK|Okay|首先|用户|让我|我来|"
+                                                     "我们来|The user|First|Let|So|Alright|Hmm|Well|"
+                                                     "根据|题目|这道|这道题|我先|我们");
+        if (!list.empty()) {
+            std::vector<std::string> pieces;
+            size_t                   p0 = 0;
+            while (p0 <= list.size()) {
+                const size_t p1 = list.find('|', p0);
+                pieces.push_back(list.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0));
+                if (p1 == std::string::npos) {
+                    break;
+                }
+                p0 = p1 + 1;
+            }
+            for (const auto & s : pieces) {
+                if (s.empty()) {
+                    continue;
+                }
+                std::vector<llama_token> ids = common_tokenize(vocab, s, false, true);
+                // 只抑制「单独成词」的那个 token；分解成多个 token 的短语跳过，
+                // 否则会把正常内容也带下去。
+                if (ids.size() == 1) {
+                    diff_params.logit_bias.emplace_back(ids[0], -100.0f);
+                }
+            }
+            LOG_INF("[diffusion] 思考链抑制：%zu 个 token（DIFFUSION_SUPPRESS=\"%s\"）\n",
+                    diff_params.logit_bias.size(), list.c_str());
+        }
+    }
+
     // ---- 常驻扩散服务：从 stdin 逐行读 JSON {"prompt":"...","max_tokens":N}，向 stdout 回一行 JSON ----
     // ---- 常驻扩散服务 ----
     //   --diffusion-server        stdin/stdout 逐行 JSON（给代理进程用）
@@ -754,12 +790,20 @@ int main(int argc, char ** argv) {
             // 不管有没有工具，都先教它「遇到含糊的题就反问，不要自己辩论」。
             // 实测盘古看到 OCR 认错的公式会写几百字「这里可能是笔误…根据上下文推测…」，
             // 把预算全烧光也不出代码。直接教它提问是最省事的止损。
+            //
+            // 踩坑：这里原来写了「例如「第 3 题的公式我看不清，能重新发一下吗？」」，
+            // 结果盘古把这句示例当成要执行的答案，输出变成
+            //   「所以，我回复：：第 3 题的公式我看不清，能重新发一下吗？，但这里，规则是…」
+            // 反过来绕在示例上。示例一律不写，只写抽象要求。
+            //
+            // 第二次踩坑：原来第 3 条写「普通对话 → 正常回答即可，不要套上面两条」，
+            // 盘古把这句原文抄进回答里（「这是一个普通对话，所以正常回答即可，不要套上面两条」）。
+            // 规则文本越像「可以说的话」越容易被抄，所以全部改成不带引号、不像答案的短句。
             const std::string kRules =
-                "\n\n【回答前先判断】\n"
-                "1. 如果题目看不清、有矛盾、缺关键条件（比如没说 n 的范围、公式符号对不上）"
-                "→ 立刻停，直接问用户一句话。例如「第 3 题的公式我看不清，能重新发一下吗？」"
-                "不要写「这里可能是笔误」「根据上下文推测」这类分析。\n"
-                "2. 题目清楚 → 直接给答案或代码，不要写思考过程、不要复述题目。\n";
+                "\n\n【判断】\n"
+                "题目缺条件或看不清时，只问一句要什么，不解释。\n"
+                "题目清楚时，直接给结果。\n"
+                "闲聊和常识问题，照常聊，不作分析。\n";
 
             std::string              formatted = format_input_text(user_prompt + kRules, params.system_prompt, true, model);
 
